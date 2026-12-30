@@ -1,0 +1,180 @@
+namespace httpcache
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    InvalidDirective
+    InvalidVary
+    InvalidValidator
+    InvalidTiming
+    TooLarge
+}
+
+/// A complete request field in wire order, with no merging of repeated values.
+@derive(Eq, Show)
+pub struct Field {
+    pub name: str
+    pub value: str
+}
+
+/// Use an exact URI including the query. The request must already be a GET.
+pub struct Request {
+    pub uri: str
+    pub fields: Vec<Field> = []
+    pub control: Option<str> = .None
+}
+
+/// Whole seconds. Use the same time base for sent, received, date and lookup.
+pub struct Response {
+    pub status: u16 = 200
+    pub control: Option<str> = .None
+    pub vary: Option<str> = .None
+    pub etag: Option<str> = .None
+    pub set_cookie: bool = false
+    pub sent: u64
+    pub received: u64
+    pub date: Option<u64> = .None
+    pub age: u64 = 0
+}
+
+@derive(Eq, Show)
+pub enum Decision {
+    Hit(u64)
+    Revalidate(str)
+    Fetch
+    OnlyIfCachedMiss
+}
+
+/// Private GET metadata only. The caller stores and invalidates the body.
+pub struct Entry {
+    priv uri: str
+    priv vary: Vec<str>
+    priv values: Vec<Field>
+    priv received: u64
+    priv initial_age: u64
+    priv lifetime: u64
+    priv validate: bool
+    priv etag: Option<str>
+}
+
+priv fn add(a: u64, b: u64) -> u64 {
+    if std.u64.MAX - a < b { return std.u64.MAX }
+    a + b
+}
+
+priv fn control(value: Option<str>) -> httpheaders.CacheControl fails { Error } {
+    let .Some(v) = value else { return httpheaders.CacheControl {} }
+    try { httpheaders.parse_cache_control(v)? } catch { _ => fail .InvalidDirective }
+}
+
+priv fn seconds(c: httpheaders.CacheControl, key: str) -> Option<u64> fails { Error } {
+    let .Some(v) = c.value(key) else { return .None }
+    try { .Some(std.text.parse_u64(v)?) } catch { _ => fail .InvalidDirective }
+}
+
+priv fn names(value: Option<str>) -> Vec<str> fails { Error } {
+    let .Some(v) = value else { return [] }
+    let list = try { httpheaders.parse_vary(v)? } catch { _ => fail .InvalidVary }
+    if list.is_empty() { fail .InvalidVary }
+    if list.len() > 64 { fail .TooLarge }
+    list
+}
+
+priv fn eligible(r: Request) -> bool fails { Error } {
+    if r.uri.len() > 16384 || r.fields.len() > 256 { fail .TooLarge }
+    if r.uri.is_empty() { return false }
+    let total = 0u64
+    let allowed = true
+    for field in r.fields {
+        if field.name.len() > 256 || field.value.len() > 16384 { fail .TooLarge }
+        total += field.name.len() + field.value.len()
+        if total > 65536 { fail .TooLarge }
+        let key = std.text.ascii_lower_str(field.name)
+        if key == "cache-control" { fail .InvalidDirective }
+        if key == "authorization" || key == "cookie" || key == "proxy-authorization" ||
+            key == "range" || key.starts_with("if-") || key == "pragma" { allowed = false }
+    }
+    allowed
+}
+
+priv fn variant(r: Request, keys: [str]) -> Vec<Field> {
+    let result: Vec<Field> = []
+    for key in keys {
+        for f in r.fields {
+            if key.eq_ignore_ascii_case(f.name) {
+                result.push(Field { name: key.clone(), value: f.value.clone() })
+            }
+        }
+    }
+    result
+}
+
+priv fn check_tag(value: str) fails { Error } {
+    if value.len() > 8192 { fail .TooLarge }
+    let raw: [u8] = value
+    let at = if value.starts_with("W/") { 2u64 } else { 0u64 }
+    if raw.len() < at + 2 || raw[at] != '"' || raw[raw.len()-1] != '"' { fail .InvalidValidator }
+    for b in raw[at+1..raw.len()-1] {
+        if b < 33 || b == 34 || b == 127 { fail .InvalidValidator }
+    }
+}
+
+/// Consider one complete GET response. None means do not store it.
+pub fn store(request: Request, response: Response) -> Option<Entry> fails { Error } {
+    if response.status != 200 || response.set_cookie || !eligible(request)? { return .None }
+    if response.received < response.sent { fail .InvalidTiming }
+    let incoming = control(request.control)?
+    let cc = control(response.control)?
+    if incoming.has("no-store") || cc.has("no-store") || cc.has("must-understand") { return .None }
+    let list = names(response.vary)?
+    if list.len() > 0 && list[0] == "*" { return .None }
+    for key in list { if key == "cache-control" { return .None } }
+    if response.etag is .Some(tag) { check_tag(tag)? }
+    let lifetime = 0u64
+    if seconds(cc, "max-age")? is .Some(maximum) { lifetime = maximum }
+    if response.etag.is_none() && (cc.has("no-cache") || lifetime == 0) { return .None }
+    let age = add(response.age, response.received - response.sent)
+    if response.date is .Some(date) && date < response.received {
+        let apparent = response.received - date
+        if apparent > age { age = apparent }
+    }
+    let fields = variant(request, list.view_of())
+    .Some(Entry {
+        uri: request.uri.clone(), vary: move list, values: move fields,
+        received: response.received, initial_age: age, lifetime,
+        validate: cc.has("no-cache"), etag: response.etag.clone(),
+    })
+}
+
+/// Return the Age to send on a cache hit. Overflow saturates instead of wrapping.
+pub fn Entry.age(entry: Entry, now: u64) -> u64 fails { Error } {
+    if now < entry.received { fail .InvalidTiming }
+    add(entry.initial_age, now - entry.received)
+}
+
+priv fn miss(only: bool) -> Decision {
+    if only { return .OnlyIfCachedMiss }
+    .Fetch
+}
+
+/// Decide whether a candidate can satisfy this GET. Always check Vary before
+/// returning an ETag so validators cannot leak between representations.
+pub fn Entry.lookup(entry: Entry, request: Request, now: u64) -> Decision fails { Error } {
+    let cc = control(request.control)?
+    let only = cc.has("only-if-cached")
+    if cc.has("no-store") || !eligible(request)? || entry.uri != request.uri { return miss(only) }
+    if variant(request, entry.vary.view_of()) != entry.values { return miss(only) }
+    let age = entry.age(now)?
+    let fresh = age < entry.lifetime && !cc.has("no-cache") && !entry.validate
+    if seconds(cc, "max-age")? is .Some(maximum) && (maximum == 0 || age > maximum) { fresh = false }
+    if fresh && seconds(cc, "min-fresh")? is .Some(minimum) && minimum > entry.lifetime - age { fresh = false }
+    if fresh { return .Hit(age) }
+    if only { return .OnlyIfCachedMiss }
+    if entry.etag is .Some(tag) { return .Revalidate(tag.clone()) }
+    .Fetch
+}
+
+/// Resolve a cache miss when no matching candidate exists.
+pub fn missing(request: Request) -> Decision fails { Error } {
+    let _ = eligible(request)?
+    miss(control(request.control)?.has("only-if-cached"))
+}

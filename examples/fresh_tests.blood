@@ -1,0 +1,12 @@
+namespace examples
+
+test "account for origin age and transit time" {
+    let get = httpcache.Request { uri: "https://example.org/books" }
+    let reply = httpcache.Response {
+        control: .Some("private, max-age=60"),
+        sent: 100, received: 102, age: 5,
+    }
+    let .Some(entry) = httpcache.store(get, reply)? else { assert false; return }
+    assert entry.lookup(get, 110)? == .Hit(15)
+    assert entry.lookup(get, 155)? == .Fetch
+}

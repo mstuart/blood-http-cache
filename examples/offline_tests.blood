@@ -1,0 +1,6 @@
+namespace examples
+
+test "respect an offline request" {
+    let get = httpcache.Request { uri: "/books", control: .Some("only-if-cached") }
+    assert httpcache.missing(get)? == .OnlyIfCachedMiss
+}

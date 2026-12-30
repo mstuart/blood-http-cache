@@ -1,0 +1,12 @@
+namespace examples
+
+test "select the If-None-Match validator" {
+    let get = httpcache.Request { uri: "/inventory" }
+    let reply = httpcache.Response {
+        sent: 0, received: 0, etag: .Some("W/\"blue\""),
+        control: .Some("max-age=30"),
+    }
+    let .Some(entry) = httpcache.store(get, reply)? else { assert false; return }
+    assert entry.lookup(get, 29)? == .Hit(29)
+    assert entry.lookup(get, 30)? == .Revalidate("W/\"blue\"")
+}

@@ -1,0 +1,19 @@
+namespace examples
+
+test "keep language variants separate" {
+    let en = httpcache.Request {
+        uri: "/books",
+        fields: [httpcache.Field { name: "Accept-Language", value: "en" }],
+    }
+    let de = httpcache.Request {
+        uri: "/books",
+        fields: [httpcache.Field { name: "accept-language", value: "de" }],
+    }
+    let reply = httpcache.Response {
+        sent: 0, received: 1,
+        vary: .Some("Accept-Language"), control: .Some("max-age=300"),
+    }
+    let .Some(entry) = httpcache.store(en, reply)? else { assert false; return }
+    assert entry.lookup(en, 3)? == .Hit(3)
+    assert entry.lookup(de, 3)? == .Fetch
+}

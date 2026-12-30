@@ -1,0 +1,160 @@
+namespace httpcache
+
+priv fn get() -> Request { Request { uri: "/photos" } }
+
+priv fn reply() -> Response {
+    Response { sent: 10, received: 12, control: .Some("max-age=30"), etag: .Some("\"v1\"") }
+}
+
+priv fn entry(r: Request, s: Response) -> Entry fails { Error } {
+    let .Some(e) = store(r, s)? else { fail .InvalidDirective }
+    move e
+}
+
+test "Age includes transit plus residence and becomes stale on the boundary" {
+    let s = reply()
+    s.age = 5
+    let e = entry(get(), s)?
+    assert e.lookup(get(), 12)? == .Hit(7)
+    assert e.lookup(get(), 34)? == .Hit(29)
+    assert e.lookup(get(), 35)? == .Revalidate("\"v1\"")
+    assert e.age(50)? == 45
+}
+
+test "date controls apparent age but a future date cannot reduce corrected age" {
+    let s = reply()
+    s.date = .Some(1)
+    assert entry(get(), s)?.age(15)? == 14
+    s.date = .Some(120)
+    assert entry(get(), s)?.age(15)? == 5
+}
+
+test "bad timing fails and huge ages saturate" {
+    let s = reply()
+    s.age = std.u64.MAX
+    let e = entry(get(), s)?
+    assert e.age(100)? == std.u64.MAX
+    assert (try e.age(11)) is .Err(.InvalidTiming)
+    s.sent = 13
+    assert (try store(get(), s)) is .Err(.InvalidTiming)
+}
+
+test "request policy can narrow the reuse window" {
+    let e = entry(get(), reply())?
+    let r = get()
+    r.control = .Some("max-age=5")
+    assert e.lookup(r, 15)? == .Hit(5)
+    assert e.lookup(r, 16)? == .Revalidate("\"v1\"")
+    r.control = .Some("min-fresh=25")
+    assert e.lookup(r, 15)? == .Hit(5)
+    assert e.lookup(r, 16)? == .Revalidate("\"v1\"")
+    r.control = .Some("min-fresh=25, only-if-cached")
+    assert e.lookup(r, 15)? == .Hit(5)
+    assert e.lookup(r, 40)? == .OnlyIfCachedMiss
+    r.control = .Some("no-cache")
+    assert e.lookup(r, 12)? == .Revalidate("\"v1\"")
+    r.control = .Some("no-store")
+    assert e.lookup(r, 12)? == .Fetch
+    assert store(r, reply())?.is_none()
+}
+
+test "unusable candidates respect only-if-cached" {
+    let r = get()
+    r.control = .Some("only-if-cached")
+    let e = entry(get(), reply())?
+    assert e.lookup(r, 12)? == .Hit(2)
+    assert e.lookup(r, 40)? == .OnlyIfCachedMiss
+    r.uri = "/other"
+    assert e.lookup(r, 12)? == .OnlyIfCachedMiss
+    assert missing(r)? == .OnlyIfCachedMiss
+    assert missing(get())? == .Fetch
+}
+
+test "no implicit freshness or stale fallback" {
+    let s = reply()
+    s.control = .None
+    assert entry(get(), s)?.lookup(get(), 12)? == .Revalidate("\"v1\"")
+    s.control = .Some("no-cache, private, max-age=600")
+    assert entry(get(), s)?.lookup(get(), 12)? == .Revalidate("\"v1\"")
+    s.etag = .None
+    assert store(get(), s)?.is_none()
+    s.control = .Some("max-age=4, stale-if-error=3600")
+    assert entry(get(), s)?.lookup(get(), 20)? == .Fetch
+}
+
+test "reject unsafe reuse of credentials and partial representations" {
+    let e = entry(get(), reply())?
+    for key in ["authorization", "cOoKie", "Proxy-Authorization", "Range", "If-Match", "Pragma"] {
+        let r = get()
+        r.fields.push(Field { name: key.clone(), value: "x" })
+        assert store(r, reply())?.is_none()
+        assert e.lookup(r, 12)? == .Fetch
+    }
+    let s = reply()
+    s.status = 206
+    assert store(get(), s)?.is_none()
+    s.status = 200
+    s.set_cookie = true
+    assert store(get(), s)?.is_none()
+}
+
+test "bypass forbidden storage directives" {
+    let s = reply()
+    s.vary = .Some("*")
+    assert store(get(), s)?.is_none()
+    s.vary = .Some("Cache-Control")
+    assert store(get(), s)?.is_none()
+    s.vary = .None
+    s.control = .Some("max-age=10, no-store")
+    assert store(get(), s)?.is_none()
+    s.control = .Some("must-understand, max-age=10")
+    assert store(get(), s)?.is_none()
+}
+
+test "Vary respects repeated values and missing versus empty" {
+    let r = get()
+    r.fields = [Field { name: "x", value: "a" }, Field { name: "X", value: "b" }]
+    let s = reply()
+    s.vary = .Some("X, y, x")
+    let e = entry(r, s)?
+    r.fields.push(Field { name: "z", value: "c" })
+    assert e.lookup(r, 12)? == .Hit(2)
+    r.fields.push(Field { name: "Y", value: "" })
+    assert e.lookup(r, 12)? == .Fetch
+    r.fields = [Field { name: "X", value: "b" }, Field { name: "x", value: "a" }]
+    assert e.lookup(r, 99)? == .Fetch
+}
+
+test "never send a validator for another URI" {
+    let e = entry(get(), reply())?
+    assert e.lookup(Request { uri: "/photos?id=1" }, 500)? == .Fetch
+}
+
+test "invalid validators cannot become header values" {
+    let s = reply()
+    for value in ["*", "abc", "W/abc", "w/\"x\"", "\"a b\"", "\"\r\n\"", "\"a\",\"b\""] {
+        s.etag = .Some(value.clone())
+        assert (try store(get(), s)) is .Err(.InvalidValidator)
+    }
+    s.etag = .Some("W/\"\"")
+    assert entry(get(), s)?.lookup(get(), 60)? == .Revalidate("W/\"\"")
+}
+
+test "fail closed on ambiguous policy" {
+    let s = reply()
+    s.control = .Some("max-age=1,max-age=99")
+    assert (try store(get(), s)) is .Err(.InvalidDirective)
+    s.control = .Some("max-age=1")
+    s.vary = .Some("X, *")
+    assert (try store(get(), s)) is .Err(.InvalidVary)
+    let r = get()
+    r.fields.push(Field { name: "Cache-Control", value: "no-store" })
+    assert (try store(r, reply())) is .Err(.InvalidDirective)
+    assert (try missing(r)) is .Err(.InvalidDirective)
+}
+
+test "bounded input sizes" {
+    let r = get()
+    for _ in 0u64..257u64 { r.fields.push(Field { name: "x", value: "" }) }
+    assert (try store(r, reply())) is .Err(.TooLarge)
+}
