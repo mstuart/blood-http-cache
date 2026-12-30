@@ -2,7 +2,11 @@
 
 Track age, separate variants, and send a validator when a stored response goes stale.
 
-Run `bash scripts/check-examples.sh` in the library root to try each example in a separate consumer package. Start with the [installation instructions](start.md).
+Run `bash scripts/check-examples.sh` in the library root to run all examples together in a temporary consumer package. Start with the [installation instructions](start.md).
+
+## Calculate the age
+
+Use the larger of the apparent age at receipt and the Age value plus the request duration. Then add the time spent in storage. With a 60-second lifetime and seven seconds of age at receipt, the entry has 53 seconds left. At exactly 60 seconds it needs validation or a new request.
 
 ## Store a representation
 
@@ -21,7 +25,7 @@ Call `store` for the 200 response. Keep each returned entry with its own body an
 | `.Fetch`            | Fetch a complete response if no other candidate matches.            |
 | `.OnlyIfCachedMiss` | Keep the request offline and report a miss if no candidate matches. |
 
-After a 304 response, merge headers according to [RFC 9111 section 3.2](https://www.rfc-editor.org/rfc/rfc9111#section-3.2), keep the matching body, and call `store` with the original unconditional request, the merged 200 metadata and fresh timings. If the merge is ambiguous, fetch a full response.
+After a 304 response, [match its validators to a stored response](https://www.rfc-editor.org/rfc/rfc9111#section-4.3.4). Merge the headers according to [RFC 9111 section 3.2](https://www.rfc-editor.org/rfc/rfc9111#section-3.2), keep the matching body, and call `store` with the original unconditional request, the merged 200 metadata and fresh timings. If the merge is ambiguous, fetch a full response.
 
 ## Know the scope
 
@@ -87,4 +91,29 @@ test "respect an offline request" {
 }
 ```
 
-See the [API reference](api.md) for the complete list of declarations.
+## Keep a copy usable for five more seconds
+
+An offline caller needs at least five seconds of freshness. The entry is five seconds old at receipt. At time 32 it still qualifies, including the exact boundary. At 33 it remains fresh for an ordinary GET but fails the offline caller's stricter requirement. At 37 even the ordinary GET needs to revalidate.
+
+```blood
+namespace examples
+
+test "keep an offline read offline when the cached copy expires" {
+    let request = httpcache.Request { uri: "/forecast" }
+    let response = httpcache.Response {
+        sent: 10, received: 12, age: 3,
+        control: .Some("max-age=30"), etag: .Some("\"sunny\""),
+    }
+    let assert .Some(entry) = httpcache.store(request, response)?
+    let offline = httpcache.Request {
+        uri: "/forecast", control: .Some("only-if-cached, min-fresh=5"),
+    }
+
+    assert entry.lookup(offline, 32)? == .Hit(25)
+    assert entry.lookup(offline, 33)? == .OnlyIfCachedMiss
+    assert entry.lookup(request, 33)? == .Hit(26)
+    assert entry.lookup(request, 37)? == .Revalidate("\"sunny\"")
+}
+```
+
+See the [API reference](api.md) for signatures and error handling.

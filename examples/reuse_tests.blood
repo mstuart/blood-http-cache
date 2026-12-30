@@ -1,0 +1,18 @@
+namespace examples
+
+test "keep an offline read offline when the cached copy expires" {
+    let request = httpcache.Request { uri: "/forecast" }
+    let response = httpcache.Response {
+        sent: 10, received: 12, age: 3,
+        control: .Some("max-age=30"), etag: .Some("\"sunny\""),
+    }
+    let assert .Some(entry) = httpcache.store(request, response)?
+    let offline = httpcache.Request {
+        uri: "/forecast", control: .Some("only-if-cached, min-fresh=5"),
+    }
+
+    assert entry.lookup(offline, 32)? == .Hit(25)
+    assert entry.lookup(offline, 33)? == .OnlyIfCachedMiss
+    assert entry.lookup(request, 33)? == .Hit(26)
+    assert entry.lookup(request, 37)? == .Revalidate("\"sunny\"")
+}

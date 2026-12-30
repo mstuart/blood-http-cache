@@ -1,0 +1,8 @@
+Package {
+    name: "examples"
+    toolchain: "0.0.27"
+    caps: []
+    deps: [
+        Dep { name: "httpcache", source: .Git { url: "https://github.com/mstuart/blood-http-cache.git", rev: "4558d6b690e3e378b79aa3f47c2d685fc48213de" }, caps: [] }
+    ]
+}

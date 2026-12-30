@@ -44,6 +44,8 @@ pub fn store(request: Request, response: Response) -> Option<Entry> fails { Erro
 
 ### Decision
 
+`Hit` carries the current age in seconds. `Revalidate` carries the matching ETag. `OnlyIfCachedMiss` rules out a network request. See [how to act on each result](guide.md#read-a-candidate).
+
 ```text
 pub enum Decision {
     Hit(u64)
@@ -98,7 +100,7 @@ pub struct Request {
 
 ### Response
 
-Whole seconds. Use the same time base for sent, received, date and lookup.
+Use whole seconds on a common time base for `sent`, `received`, `date` and lookup. Pass `age` as a duration. Set `set_cookie` if any Set-Cookie line was present, even if it clears a cookie.
 
 ```text
 pub struct Response {
@@ -113,3 +115,15 @@ pub struct Response {
     pub age: u64 = 0
 }
 ```
+
+## Recover from an unusable entry
+
+| Error              | What to check                                                                                    |
+| ------------------ | ------------------------------------------------------------------------------------------------ |
+| `InvalidDirective` | Pass Cache-Control once through `control`. Check for duplicate directives and invalid arguments. |
+| `InvalidVary`      | Check for invalid field names or a wildcard mixed with other names.                              |
+| `InvalidValidator` | Pass one quoted ETag. Preserve `W/` if the origin supplied it.                                   |
+| `InvalidTiming`    | Keep `sent ≤ received ≤ now`, in whole seconds on the same time base.                            |
+| `TooLarge`         | Bypass caching. Truncating a key could match the wrong representation.                           |
+
+A valid response can still yield `.None`. Common reasons include `no-store`, an unsafe request, or a response without a reusable lifetime or validator. Don't fall back to an older stored copy if the response forbids storage.

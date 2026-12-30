@@ -1,44 +1,14 @@
 # blood-http-cache
 
-Decide whether a private client can reuse a complete GET response. Match the URI and `Vary` fields, calculate the current age, and select an ETag for revalidation. Your application keeps the response body.
+[![Blood checks](https://github.com/mstuart/blood-http-cache/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/mstuart/blood-http-cache/actions/workflows/check.yml)
 
-[Get started](docs/pages/start.md) · [Caching guide](docs/pages/guide.md) · [API reference](docs/pages/api.md) · [Examples](examples/)
+Decide whether a private HTTP client can reuse a GET response, send an ETag for validation, or fetch a new copy. You keep the body and headers alongside the metadata that `httpcache` returns.
 
-## Verify the package
+[Install](#install) · [Get started](docs/pages/start.md) · [Caching guide](docs/pages/guide.md) · [API reference](docs/pages/api.md) · [Examples](#run-all-examples)
 
-Use [Blood 0.0.27](https://github.com/anomalyco/blood/releases/tag/v0.0.27), Git, and a C compiler supported by Blood. The package requests no capabilities. The first fetch downloads a pinned revision of [blood-http-headers](https://github.com/mstuart/blood-http-headers).
+## When does a response go stale?
 
-```sh
-blood pkg fetch
-blood check --frozen
-blood lint --frozen
-blood test --engine native --frozen
-bash scripts/check-examples.sh
-```
-
-## Install in an application
-
-Use a Git checkout of the package. If you extracted a source archive, create a local revision in that directory first.
-
-```sh
-git init -b main
-git add -- src package.blood package.lock LICENSE
-git commit -m "Import blood-http-cache 0.1.0"
-```
-
-From your application's root, use the absolute path to that checkout. Use a path without spaces.
-
-```sh
-lib=/absolute/path/to/blood-http-cache
-blood pkg add "file://$lib" --name=httpcache --rev="$(git -C "$lib" rev-parse HEAD)"
-blood check --frozen
-```
-
-For a shared project, pin a Git URL and revision available to every contributor. Commit `package.blood` and `package.lock` together.
-
-## Try the package
-
-Save this test as `fresh_tests.blood` in the source directory of a package named `examples`. Change the namespace if your package has a different name. Run `blood test --engine native --frozen`.
+An origin returns `Age: 5` and `Cache-Control: private, max-age=60`. Your request took two seconds. How much time do you have left?
 
 ```blood
 namespace examples
@@ -55,34 +25,73 @@ test "account for origin age and transit time" {
 }
 ```
 
-## Store a representation
+At receipt the response is seven seconds old. Eight seconds later, `.Hit(15)` tells you to reuse the body and set `Age: 15`. At time 155 the age reaches 60. This response has no ETag, so the client needs a full fetch.
 
-Use one cache per security context. Pass a complete GET with an exact URI, including the origin and query if the cache spans multiple origins. Put the combined `Cache-Control` field in `control`. Pass the remaining validated request fields in `fields` in wire order. Keep repeated values separate. Mark any response with `Set-Cookie` by setting `set_cookie`. Supply the combined `Vary` value and the exact ETag, including quotes.
+## Install
 
-Use whole seconds on a common time base for `sent`, `received`, `date` and `now`. Parse `Date` as Unix seconds and `Age` as a nonnegative count. Bypass caching when input fields are invalid or ambiguous.
+Use [Blood 0.0.27](https://github.com/anomalyco/blood/releases/tag/v0.0.27), Git, and a C compiler supported by Blood. Run the following commands in the directory containing your application's `package.blood`.
 
-Call `store` for the 200 response. Keep each returned entry with its own body and response headers. On `.None`, skip storage. On an error, discard that candidate. Invalidate affected entries on writes and when a new response forbids storage. The package provides policy only. It never stores bodies, sends requests, or runs eviction.
+```sh
+blood pkg add https://github.com/mstuart/blood-http-cache.git --name=httpcache --rev=4558d6b690e3e378b79aa3f47c2d685fc48213de
+blood check --frozen
+```
 
-## Read a candidate
+The first install fetches [blood-http-headers](https://github.com/mstuart/blood-http-headers) as a dependency. Neither package needs runtime capabilities. Commit `package.blood` and `package.lock` together.
 
-| Decision | Next action |
+Save [this test](examples/fresh_tests.blood) in your package's source directory. Replace `namespace examples` with your package's namespace and run `blood test --engine native --frozen`. To start from an empty directory, follow [Get started](docs/pages/start.md).
+
+## Choose the next request
+
+| Result | What the client should do |
 | --- | --- |
-| `.Hit(age)` | Return the stored representation and update the Age field. |
-| `.Revalidate(tag)` | Send `If-None-Match` with this exact value. |
-| `.Fetch` | Fetch a complete response if no other candidate matches. |
-| `.OnlyIfCachedMiss` | Keep the request offline and report a miss if no candidate matches. |
+| `.Hit(age)` | Return the matching body and update the Age field. |
+| `.Revalidate(tag)` | Use the exact ETag in `If-None-Match`. Keep its quotes and any `W/` prefix. |
+| `.Fetch` | Try another variant or send a complete GET. |
+| `.OnlyIfCachedMiss` | Try another cached variant. If none matches, report an offline miss. |
 
-After a 304 response, merge headers according to [RFC 9111 section 3.2](https://www.rfc-editor.org/rfc/rfc9111#section-3.2), keep the matching body, and call `store` with the original unconditional request, the merged 200 metadata and fresh timings. If the merge is ambiguous, fetch a full response.
+Call `missing(request)?` when you have no candidates. It checks `only-if-cached` before you go to the network.
 
-## Know the scope
+## What to store
 
-The policy uses explicit `max-age`, `no-cache`, `no-store`, `min-fresh` and `only-if-cached`. It supports weak and strong ETags. It never serves stale responses, even with `max-stale` or `stale-if-error`. Without a freshness lifetime, an ETag allows revalidation only. There is no heuristic freshness, shared-cache mode, range combination, Expires or Last-Modified handling.
+Use a separate cache for each user or security context. Supply the full URI, the combined Cache-Control value, and the other request fields in wire order. Mark responses that set cookies. The library skips requests with credentials in `Authorization` or `Cookie`, but it can't infer which custom headers identify a tenant.
 
-Requests with authorization, cookies, Pragma, ranges or conditional headers bypass storage and reuse. The same applies to responses with `Set-Cookie`, `Vary: *` or `Vary: Cache-Control`. Exact field comparison may cause extra misses. Keep custom authentication headers and tenant data out of shared storage. See [RFC 9111](https://www.rfc-editor.org/rfc/rfc9111) for the full caching model.
+Keep a returned `Entry` with the exact representation it describes. Discard candidates that fail validation. Your application handles eviction, invalidation after writes and merging headers after a 304. The policy requires explicit `max-age` for fresh reuse and never serves stale content. It doesn't implement shared caching or heuristic expiration.
 
-## Build the documentation
+## Try another case
 
-Use Node.js 24, npm, and Info-ZIP. From the repository root, run these commands and open [the local site](http://127.0.0.1:4184).
+- [Select the right language](examples/vary_tests.blood) when the origin sends `Vary: Accept-Language`.
+- [Revalidate an expired entry](examples/validate_tests.blood) with a weak ETag.
+- [Respect a minimum freshness window](examples/reuse_tests.blood) when the caller must stay offline.
+- [Handle an empty cache](examples/offline_tests.blood) without making a request.
+
+## Run all examples
+
+From the repository root, run the [example project](examples/) with its [pinned dependencies](examples/package.blood). The first run needs GitHub access.
+
+```sh
+cd examples
+blood pkg lock
+blood check --frozen
+blood test --engine native --frozen
+```
+
+Expect `passed=5` and `failed=0`. To test local changes, return to the repository root and run `bash scripts/check-examples.sh`.
+
+## Verify a checkout
+
+From the library root, run the package tests and then the examples. The examples script installs your working source in a temporary project with a fresh package cache. It needs network access to fetch dependencies.
+
+```sh
+blood pkg fetch
+blood check --frozen
+blood lint --frozen
+blood test --engine native --frozen
+bash scripts/check-examples.sh
+```
+
+### Preview the documentation
+
+Use Node.js 24, npm, and Info-ZIP. Run these commands from the library root and open [the local site](http://127.0.0.1:4184).
 
 ```sh
 cd docs
