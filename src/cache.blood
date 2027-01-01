@@ -81,9 +81,8 @@ priv fn names(value: Option<str>) -> Vec<str> fails { Error } {
 
 priv fn eligible(r: Request) -> bool fails { Error } {
     if r.uri.len() > 16384 || r.fields.len() > 256 { fail .TooLarge }
-    if r.uri.is_empty() { return false }
     let total = 0u64
-    let allowed = true
+    let allowed = !r.uri.is_empty()
     for field in r.fields {
         if field.name.len() > 256 || field.value.len() > 16384 { fail .TooLarge }
         total += field.name.len() + field.value.len()
@@ -120,7 +119,7 @@ priv fn check_tag(value: str) fails { Error } {
 
 /// Consider one complete GET response. None means do not store it.
 pub fn store(request: Request, response: Response) -> Option<Entry> fails { Error } {
-    if response.status != 200 || response.set_cookie || !eligible(request)? { return .None }
+    if !eligible(request)? || response.status != 200 || response.set_cookie { return .None }
     if response.received < response.sent { fail .InvalidTiming }
     let incoming = control(request.control)?
     let cc = control(response.control)?
@@ -156,18 +155,92 @@ priv fn miss(only: bool) -> Decision {
     .Fetch
 }
 
+/// Time relative to the freshness boundary, independent of reuse policy.
+@derive(Copy, Eq, Show)
+pub enum Freshness { Fresh(u64), Stale(u64) }
+
+/// The first reason a lookup chose to reuse, validate or bypass a candidate.
+@derive(Copy, Eq, Show)
+pub enum Reason {
+    Fresh, Ineligible, NoStore, DifferentUri, DifferentVariant,
+    RequestNoCache, ResponseNoCache, Expired, MaxAge, MinFresh,
+}
+
+/// Report seconds until expiry or seconds since expiry. Equality is stale.
+pub fn Entry.freshness(entry: Entry, now: u64) -> Freshness fails { Error } {
+    let age = entry.age(now)?
+    if age >= entry.lifetime { return .Stale(age - entry.lifetime) }
+    .Fresh(entry.lifetime - age)
+}
+
+/// Return the normalized variant dimensions without stored values.
+pub fn Entry.vary_names(entry: Entry) -> Vec<str> { entry.vary.clone() }
+
+// Stored fields are grouped by Vary key. Walk them in place to avoid copying
+// every candidate request value on the lookup path.
+priv fn same_values(entry: Entry, fields: [Field]) -> bool {
+    let at = 0u64
+    for key in entry.vary {
+        for field in fields {
+            if !key.eq_ignore_ascii_case(field.name) { continue }
+            if at == entry.values.len() || key != entry.values[at].name ||
+                field.value != entry.values[at].value { return false }
+            at += 1
+        }
+        if at < entry.values.len() && entry.values[at].name == key { return false }
+    }
+    at == entry.values.len()
+}
+
+/// Compare storage keys independent of Vary order or response freshness.
+pub fn Entry.same_variant(entry: Entry, other: Entry) -> bool {
+    if entry.uri != other.uri || entry.vary.len() != other.vary.len() { return false }
+    for key in entry.vary {
+        let found = for candidate in other.vary {
+            if key == candidate { break true }
+        } else { false }
+        if !found { return false }
+    }
+    same_values(entry, other.values.view_of())
+}
+
+priv fn bypass(entry: Entry, request: Request, cc: httpheaders.CacheControl) -> Option<Reason> fails { Error } {
+    if !eligible(request)? { return .Some(.Ineligible) }
+    if cc.has("no-store") { return .Some(.NoStore) }
+    if entry.uri != request.uri { return .Some(.DifferentUri) }
+    if !same_values(entry, request.fields.view_of()) { return .Some(.DifferentVariant) }
+    .None
+}
+
+/// Select candidates without consulting a clock. A match still needs lookup.
+pub fn Entry.matches(entry: Entry, request: Request) -> bool fails { Error } {
+    bypass(entry, request, control(request.control)?)?.is_none()
+}
+
+priv fn policy(entry: Entry, cc: httpheaders.CacheControl, age: u64) -> Reason fails { Error } {
+    if cc.has("no-cache") { return .RequestNoCache }
+    if entry.validate { return .ResponseNoCache }
+    if age >= entry.lifetime { return .Expired }
+    if seconds(cc, "max-age")? is .Some(maximum) && (maximum == 0 || age > maximum) { return .MaxAge }
+    if seconds(cc, "min-fresh")? is .Some(minimum) && minimum > entry.lifetime - age { return .MinFresh }
+    .Fresh
+}
+
+/// Return only a diagnostic label, never a URI, header value or validator.
+pub fn Entry.explain(entry: Entry, request: Request, now: u64) -> Reason fails { Error } {
+    let cc = control(request.control)?
+    if bypass(entry, request, cc)? is .Some(reason) { return reason }
+    policy(entry, cc, entry.age(now)?)?
+}
+
 /// Decide whether a candidate can satisfy this GET. Always check Vary before
 /// returning an ETag so validators cannot leak between representations.
 pub fn Entry.lookup(entry: Entry, request: Request, now: u64) -> Decision fails { Error } {
     let cc = control(request.control)?
     let only = cc.has("only-if-cached")
-    if cc.has("no-store") || !eligible(request)? || entry.uri != request.uri { return miss(only) }
-    if variant(request, entry.vary.view_of()) != entry.values { return miss(only) }
+    if bypass(entry, request, cc)?.is_some() { return miss(only) }
     let age = entry.age(now)?
-    let fresh = age < entry.lifetime && !cc.has("no-cache") && !entry.validate
-    if seconds(cc, "max-age")? is .Some(maximum) && (maximum == 0 || age > maximum) { fresh = false }
-    if fresh && seconds(cc, "min-fresh")? is .Some(minimum) && minimum > entry.lifetime - age { fresh = false }
-    if fresh { return .Hit(age) }
+    if policy(entry, cc, age)? == .Fresh { return .Hit(age) }
     if only { return .OnlyIfCachedMiss }
     if entry.etag is .Some(tag) { return .Revalidate(tag.clone()) }
     .Fetch
