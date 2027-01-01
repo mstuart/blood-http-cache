@@ -8,6 +8,46 @@ Each candidate accepts a URI of 16,384 bytes and up to 256 request fields totali
 
 ## Functions and methods
 
+### Entry.explain
+
+Get the first policy reason for a decision without exposing the URI, request values or ETag. Use `lookup` to select the action, including offline handling.
+
+```text
+pub fn Entry.explain(entry: Entry, request: Request, now: u64) -> Reason fails { Error }
+```
+
+### Entry.freshness
+
+Get the seconds until expiry or elapsed since expiry. This reports age relative to lifetime only. For example, a fresh response can require validation.
+
+```text
+pub fn Entry.freshness(entry: Entry, now: u64) -> Freshness fails { Error }
+```
+
+### Entry.matches
+
+Check the URI, Vary fields and request eligibility without consulting a clock. A match still needs `lookup` before reuse.
+
+```text
+pub fn Entry.matches(entry: Entry, request: Request) -> bool fails { Error }
+```
+
+### Entry.same_variant
+
+Compare exact URIs, Vary name sets and corresponding values. The order of distinct field names is irrelevant. Order within a repeated field matters. Only compare entries within one cache partition.
+
+```text
+pub fn Entry.same_variant(entry: Entry, other: Entry) -> bool
+```
+
+### Entry.vary_names
+
+Get a copy of the normalized Vary names in first-seen order. This excludes the stored request values.
+
+```text
+pub fn Entry.vary_names(entry: Entry) -> Vec<str>
+```
+
 ### Entry.age
 
 Return the Age to send on a cache hit. Overflow saturates instead of wrapping.
@@ -41,6 +81,18 @@ pub fn store(request: Request, response: Response) -> Option<Entry> fails { Erro
 ```
 
 ## Types and errors
+
+### Freshness and Reason
+
+```text
+pub enum Freshness { Fresh(u64), Stale(u64) }
+pub enum Reason {
+    Fresh, Ineligible, NoStore, DifferentUri, DifferentVariant,
+    RequestNoCache, ResponseNoCache, Expired, MaxAge, MinFresh,
+}
+```
+
+At the exact expiry boundary the result is `.Stale(0)`. Request field limits and conflicting Cache-Control sources are checked even for an empty URI, a no-store lookup, a non-200 response or a response setting cookies.
 
 ### Decision
 

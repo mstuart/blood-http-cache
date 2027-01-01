@@ -158,3 +158,83 @@ test "bounded input sizes" {
     for _ in 0u64..257u64 { r.fields.push(Field { name: "x", value: "" }) }
     assert (try store(r, reply())) is .Err(.TooLarge)
 }
+
+test "no-store cannot hide conflicting control sources or oversized fields" {
+    let e = entry(get(), reply())?
+    let r = get()
+    r.control = .Some("no-store, only-if-cached")
+    r.fields.push(Field { name: "cache-control", value: "only-if-cached" })
+    assert (try e.lookup(r, 12)) is .Err(.InvalidDirective)
+    r.fields = [Field { name: "x", value: std.text.repeat("x", 16385) }]
+    assert (try e.lookup(r, 12)) is .Err(.TooLarge)
+    r.uri = ""
+    assert (try missing(r)) is .Err(.TooLarge)
+}
+
+test "freshness is independent of permission to reuse and respects saturated ages" {
+    let s = reply()
+    s.control = .Some("no-cache, max-age=30")
+    let e = entry(get(), s)?
+    assert e.freshness(12)? == .Fresh(28)
+    assert e.explain(get(), 12)? == .ResponseNoCache
+    assert e.freshness(40)? == .Stale(0)
+    assert e.freshness(41)? == .Stale(1)
+    assert (try e.freshness(11)) is .Err(.InvalidTiming)
+    s.age = std.u64.MAX
+    assert entry(get(), s)?.freshness(999)? == .Stale(std.u64.MAX - 30)
+}
+
+test "request policy reasons agree with the actual offline decision" {
+    let e = entry(get(), reply())?
+    let r = get()
+    assert e.matches(r)? && e.explain(r, 12)? == .Fresh
+    assert e.explain(r, 40)? == .Expired
+    r.control = .Some("max-age=1, only-if-cached")
+    assert e.explain(r, 12)? == .MaxAge && e.lookup(r, 12)? == .OnlyIfCachedMiss
+    r.control = .Some("min-fresh=29")
+    assert e.explain(r, 12)? == .MinFresh
+    r.control = .Some("no-cache")
+    assert e.explain(r, 12)? == .RequestNoCache && e.matches(r)?
+    r.control = .Some("no-store")
+    assert e.explain(r, 12)? == .NoStore && !e.matches(r)?
+    r.control = .None
+    r.uri = "/other"
+    assert e.explain(r, 0)? == .DifferentUri && !e.matches(r)?
+    r.fields.push(Field { name: "Cookie", value: "opaque" })
+    assert e.explain(r, 0)? == .Ineligible
+}
+
+test "storage identity ignores key ordering but preserves repeated values and absent fields" {
+    let r = get()
+    r.fields = [Field { name: "A", value: "1" }, Field { name: "b", value: "" }, Field { name: "a", value: "2" }]
+    let s = reply()
+    s.vary = .Some("B, A, absent")
+    let e = entry(r, s)?
+    assert e.vary_names() == ["b", "a", "absent"]
+    s.vary = .Some("absent, a, b")
+    s.etag = .Some("\"v2\"")
+    let newer = entry(r, s)?
+    assert e.same_variant(newer) && newer.same_variant(e)
+    s.vary = .Some("a, b, other")
+    assert !e.same_variant(entry(r, s)?)
+    r.fields[2].value = "1"
+    assert !e.matches(r)? && e.explain(r, 0)? == .DifferentVariant
+    assert e.lookup(r, 99)? == .Fetch
+    r.fields = [Field { name: "a", value: "1" }, Field { name: "a", value: "2" }]
+    assert !e.matches(r)?
+    r.fields.push(Field { name: "B", value: "" })
+    assert e.matches(r)?
+    r.fields.push(Field { name: "Absent", value: "" })
+    assert !e.matches(r)?
+}
+
+test "storage validates field limits even on responses skipped by status or cookies" {
+    let r = get()
+    r.fields = [Field { name: std.text.repeat("a", 257), value: "" }]
+    let s = reply()
+    s.status = 404
+    assert (try store(r, s)) is .Err(.TooLarge)
+    s.status = 200
+    s.set_cookie = true
+    assert (try store(r, s)) is .Err(.TooLarge)
+}

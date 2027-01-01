@@ -117,3 +117,9 @@ test "keep an offline read offline when the cached copy expires" {
 ```
 
 See the [API reference](api.md) for signatures and error handling.
+
+## Diagnose an offline miss
+
+A request with `min-fresh=30, only-if-cached` cannot use a response with 28 seconds left. In that case `freshness(now)` returns `.Fresh(28)`, `explain(request, now)` returns `.MinFresh`, and `lookup(request, now)` returns `.OnlyIfCachedMiss`. Log the reason and follow the lookup decision.
+
+Within one cache partition, use `same_variant` to find a replacement slot when a new response lists the same Vary fields in another order. If the set of dimensions changes, invalidate obsolete candidates according to the storage policy. A request that matches the stored variant may still require revalidation.
